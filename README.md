@@ -1,5 +1,6 @@
 # Async Homework Tracker API
-Асинхронное взаимодействие микросервисов через брокер сообщений RabbitMQ на примере трекера домашних заданий (из прошлой домашки).
+
+Асинхронное взаимодействие микросервисов через брокер сообщений RabbitMQ на примере трекера домашних заданий.
 
 ## Как запустить?
 
@@ -15,7 +16,7 @@ docker compose up --build
 
 ### 1. Сквозная операция
 
-**Сценарий:** клиент `POST /jobs` → сервис A сохраняет задачу (`JOBS[job_id] = {status: "ACCEPTED"}`) и публикует сообщение в очередь `tasks` → сервис B (`worker.py`) забирает сообщение, выполняет `process_deadline()`, публикует результат в очередь `results` → сервис A (`consume_results()`) обновляет статус на `DONE` и сохраняет `result`, `completedAt`.
+**Сценарий:** студент `POST /jobs` → сервис A сохраняет задачу (`JOBS[job_id] = {status: "ACCEPTED"}`) и пишет событие в outbox (`TaskSubmitted`) → релей отправляет его в очередь `tasks` → сервис B (`worker.py`) забирает сообщение, выполняет `process_deadline()`, пишет `JobCompleted` в outbox → релей отправляет его в `results` → сервис A (`consume_results()`) обновляет статус на `DONE` и сохраняет `result`, `completedAt`.
 
 Участники: **Сервис A** (`main.py`), **Сервис B** (`worker.py`), **RabbitMQ** (очереди `tasks`, `results`).
 
@@ -23,54 +24,30 @@ docker compose up --build
 
 | Шаг | Локальная транзакция | Событие-факт | Компенсация | Видимое промежуточное состояние |
 |---|---|---|---|---|
-| 1. Приём задачи | A: `JOBS[job_id] = {status: "ACCEPTED"}` + `INSERT outbox(TaskSubmitted)` в одной транзакции (`JOBS` in-memory) | `TaskSubmitted` (очередь `tasks`) | `TaskCancelled` (A: `JOBS[job_id]["status"] = "CANCELLED"`) | Задача в `JOBS` со статусом `ACCEPTED`, клиент получил `202` |
-| 2. Выполнение | B: `process_deadline()` + `INSERT outbox(JobCompleted)` в одной транзакции | `JobCompleted` (очередь `results`) | `JobReverted` (B: удалить результат, если он сохранён; иначе — компенсация на уровне A: `status = "FAILED"`) | Результат вычислен в B, но A ещё не знает |
-| 3. Финализация в A | A: `JOBS[job_id]["status"] = "DONE"` (идемпотентно) | `TaskFinalized` (опционально) | Нет (финальный шаг) | Статус `DONE`, клиент видит результат через `GET /jobs/{id}` |
+| 1. Приём задачи | A: `JOBS[job_id] = ACCEPTED` + `INSERT outbox(TaskSubmitted)` в одной транзакции | `TaskSubmitted` (очередь `tasks`) | `TaskCancelled` (A: `JOBS[job_id]["status"] = "CANCELLED"`) | Задача в `JOBS` со статусом `ACCEPTED`, студент получил `202` |
+| 2. Выполнение | B: `process_deadline()` + `INSERT outbox(JobCompleted)` в одной транзакции | `JobCompleted` (очередь `results`) | `JobReverted` (B: удалить результат; иначе компенсация на уровне A: `status = FAILED`) | Результат вычислен в B, но A ещё не знает |
+| 3. Финализация в A | A: `consume_event()` (идемпотентно) переводит `status` в `DONE` | `TaskFinalized` (опционально) | Нет (финальный шаг) | Статус `DONE`, студент видит результат через `GET /jobs/{id}` |
 
 **Компенсации есть у шагов 1 и 2** — они изменили состояние. Шаг 3 — финальный.
-
 
 ### 3. Хореография или оркестрация
 
 **Выбор: хореография.**
 
-Участников двое (A и B), ветвлений минимум (только успех/провал B). A публикует в `tasks`, B слушает и публикует в `results`, A слушает и обновляет `JOBS`. 
+Участников двое (A и B), ветвлений минимум (только успех/провал B). Центральный оркестратор — лишняя точка отказа. A публикует в `tasks`, B слушает и публикует в `results`, A слушает и обновляет `JOBS`.
 
 **Схема (Mermaid):**
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant A as Сервис A (main.py)
-    participant MQ as RabbitMQ
-    participant B as Сервис B (worker.py)
-
-    Client->>A: POST /jobs
-    A->>A: JOBS[job_id] = ACCEPTED + outbox(TaskSubmitted)
-    A-->>Client: 202 Accepted {id, status: ACCEPTED}
-    A->>MQ: relay публикует в очередь tasks
-    MQ->>B: TaskSubmitted
-    B->>B: process_deadline() + outbox(JobCompleted)
-    B->>MQ: relay публикует в очередь results
-    MQ->>A: JobCompleted
-    A->>A: JOBS[job_id].status = DONE (идемпотентно)
-    Client->>A: GET /jobs/{id}
-    A-->>Client: {status: DONE, result, completedAt}
-
-    alt B упал
-        B->>MQ: JobFailed (в results с полем error)
-        MQ->>A: JobFailed
-        A->>A: JOBS[job_id].status = FAILED
-        A->>MQ: TaskCancelled (компенсация)
-    end
-```
+```markdown
+**Схема:**
+![Схема саги](saga.png)
 
 ### 4. Transactional Outbox
 
-**Точка dual write в ДЗ 10:**
+**Точка dual write в ДЗ-10:**
 
-- **Сервис A** (`main.py`, `create_job`): сначала `JOBS[job_id] = {...}` (в памяти), потом `channel.basic_publish(routing_key='tasks', ...)`. Если RabbitMQ недоступен или процесс упал между этими шагами — задача в `JOBS` есть, а сообщения в `tasks` нет. Задача навсегда останется `ACCEPTED`.
-- **Сервис B** (`worker.py`, `callback`): сначала `process_deadline()`, потом `channel.basic_publish(routing_key='results', ...)`. Если publish упал — результат потерян, A не узнает о завершении.
+- **Сервис A** (`main.py`, `create_job`): `JOBS[job_id] = {...}` и `basic_publish(routing_key='tasks')` — два разных действия. Падение между ними теряет событие.
+- **Сервис B** (`worker.py`, `callback`): `process_deadline()` и `basic_publish(routing_key='results')` — аналогично.
 
 **Таблица outbox:**
 
@@ -82,36 +59,58 @@ sequenceDiagram
 | `created_at` | TIMESTAMPTZ | время создания |
 | `published_at` | TIMESTAMPTZ NULL | NULL = ещё не опубликовано |
 
-**Транзакция:** `INSERT JOBS` (или `INSERT results`) и `INSERT outbox` — если транзакция откатилась, то нет ни задачи, ни события. Если закоммитилась — событие в outbox.
+**Транзакция:**
+- В A: `INSERT JOBS` + `INSERT outbox(TaskSubmitted)` — **одна транзакция**.
+- В B: `INSERT results` (или фиксация факта) + `INSERT outbox(JobCompleted)` — **одна транзакция**.
+Если транзакция откатилась — нет ни факта, ни события. Если закоммитилась — событие гарантированно в outbox.
 
 **Релей (поллер):**
 
-1. `SELECT * FROM outbox WHERE published_at IS NULL ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED` (на PostgreSQL — чтобы несколько релеев не брали одни строки).
-2. Для каждой строки: `channel.basic_publish(exchange='', routing_key=event_type_to_queue(event_type), body=payload, properties=BasicProperties(delivery_mode=2))` с publisher confirms.
+1. `SELECT * FROM outbox WHERE published_at IS NULL ORDER BY created_at LIMIT 100 FOR UPDATE SKIP LOCKED`.
+2. Для каждой строки: `basic_publish(..., properties=BasicProperties(delivery_mode=2))` с publisher confirms.
 3. После подтверждения от RabbitMQ: `UPDATE outbox SET published_at = now() WHERE id = ?`.
-4. При ошибке publish — строка остаётся `published_at IS NULL`, релей повторит на следующем тике.
+4. Ошибка publish → строка остаётся `published_at IS NULL`, релей повторит на следующем тике.
 
-Гарантия: at-least-once. Релей может упасть после publish, но до `UPDATE` — при перезапуске событие уйдёт повторно. Поэтому консюмеры обязаны быть идемпотентными.
+**Гарантия:** at-least-once. Релей может упасть после publish, но до `UPDATE` — при перезапуске событие уйдёт повторно. Поэтому консюмеры обязаны быть идемпотентными.
 
 ### 5. Идемпотентность
 
-#### Что будет при повторной доставке `JobCompleted` в сервис A????
+#### Что будет при повторной доставке `JobCompleted` в сервис A
 
-**Без защиты:** `consume_results()` в `main.py` выполнит `JOBS[job_id]["status"] = "DONE"` повторно. Статус не изменится, но если добавить побочные эффекты (уведомление клиента, запись в audit-log) — они выполнятся дважды.
+**Без защиты:** `JOBS[job_id]["status"] = "DONE"` повторно (статус не изменится, но побочные эффекты — уведомления, аудит — продублируются).
 
-**С защитой:** A проверяет `event_id` (или `job_id` + `event_type`) в таблице `processed_events` с уникальным ограничением. Если запись уже есть — событие игнорируется, возвращается `basic_ack`. Если нет — в той же транзакции: `INSERT processed_events(event_id) ON CONFLICT DO NOTHING` + `UPDATE JOBS`.
+**С защитой:** функция `consume_event(event)` проверяет `JOBS[job_id]["status"] != "DONE"`. Если уже `DONE` — ничего не делает, возвращает `basic_ack`. Ключ — `job_id` (или `event_id` в таблице `processed_events` при наличии БД).
 
-#### Что будет при повторной доставке `TaskSubmitted` в сервис B???
+#### Что будет при повторной доставке `TaskSubmitted` в сервис B
 
-Повторная доставка в B означает, что B получил `TaskSubmitted` дважды. Защита: `INSERT results(job_id, ...) ON CONFLICT (job_id) DO NOTHING` + `INSERT outbox(JobCompleted) ON CONFLICT (event_id) DO NOTHING`. Уникальный ключ — `job_id` (бизнес-ключ) или `event_id` входящего сообщения.
+B получает `TaskSubmitted` дважды. Защита: `INSERT results(job_id, ...) ON CONFLICT (job_id) DO NOTHING` + `INSERT outbox(JobCompleted) ON CONFLICT (event_id) DO NOTHING`.
 
 #### Механизм идемпотентности
 
 | Уровень | Ключ | Механизм |
 |---|---|---|
-| Входящее событие в A (`results`) | `event_id` из сообщения (или `job_id` + `completedAt`) | `processed_events(event_id PK)` + `ON CONFLICT DO NOTHING` |
-| Входящее событие в B (`tasks`) | `job_id` (бизнес-ключ) | `results(job_id PK)` + `ON CONFLICT DO NOTHING` |
-| Исходящее событие | `event_id` (генерируется при создании outbox-строки) | `outbox(event_id UNIQUE)` |
+| Входящее событие в A (`results`) | `job_id` (или `event_id`) | Проверка `status != "DONE"` / `processed_events(event_id PK)` + `ON CONFLICT DO NOTHING` |
+| Входящее событие в B (`tasks`) | `job_id` | `results(job_id PK)` + `ON CONFLICT DO NOTHING` |
+| Исходящее событие | `event_id` | `outbox(event_id UNIQUE)` |
 
-**Ключевой принцип:** сначала «захват» ключа через `INSERT ... ON CONFLICT DO NOTHING` в транзакции, затем сайд-эффект. Если `INSERT` не вставил строку (конфликт) — эффект уже был, выходим.
+**Ключевой принцип:** сначала «захват» ключа через `INSERT ... ON CONFLICT DO NOTHING` в транзакции, затем сайд-эффект. Конфликт → эффект уже был, выходим.
 
+### Тест на идемпотентность
+
+```python
+# service_a/test_idempotency.py
+def test_duplicate_job_completed_does_not_change_state():
+    JOBS.clear()
+    JOBS["job-1"] = {"status": "ACCEPTED", "result": None, "title": "test"}
+
+    event = {"id": "job-1", "result": "done", "completedAt": "2026-01-01T00:00:00"}
+
+    consume_event(event)
+    first = dict(JOBS["job-1"])
+
+    consume_event(event)
+    second = dict(JOBS["job-1"])
+
+    assert first == second
+    assert second["status"] == "DONE"
+```
