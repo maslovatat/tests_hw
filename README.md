@@ -38,8 +38,6 @@ docker compose up --build
 
 **Схема (Mermaid):**
 
-```markdown
-**Схема:**
 ![Схема саги](saga.png)
 
 ### 4. Transactional Outbox
